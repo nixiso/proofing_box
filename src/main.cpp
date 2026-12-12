@@ -1,16 +1,20 @@
-// Proofing box thermostat: DS18B20 + relay with hysteresis.
-//   Relay ON  when temp <= TEMP_ON  (26 C)
-//   Relay OFF when temp >= TEMP_OFF (28 C)
+// Proofing box thermostat: DHT11 + relay with hysteresis.
+//   Relay ON  when temp <= lower limit (default 26 C)
+//   Relay OFF when temp >= upper limit (default 28 C)
+// Limits are set from a web page (see net.cpp) and kept in flash across reboots.
+// The control loop never waits on the network: Wi-Fi and the web server are non-blocking.
 // LED: solid while idle, ~2 Hz pulse while heating, short blips on sensor fault.
 // Sensor fault => relay OFF (fail safe).
 
 #include <Arduino.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
+#include <DHT.h>
+
+#include "net.h"
+#include "settings.h"
 
 // ---- Pin map (overridable from platformio.ini build_flags) ----
 #ifndef PIN_SENSOR
-#define PIN_SENSOR 14       // Sonoff: GPIO14 pin on the header
+#define PIN_SENSOR 14       // Sonoff: GPIO14 pin on the header (DHT11 data)
 #endif
 #ifndef PIN_RELAY
 #define PIN_RELAY 12
@@ -23,20 +27,18 @@
 #endif
 
 // ---- Control settings ----
-constexpr float TEMP_ON  = 26.0f;
-constexpr float TEMP_OFF = 28.0f;
-constexpr uint32_t SAMPLE_MS     = 1000;  // start a conversion every second
-constexpr uint32_t CONVERT_MS    = 800;   // 12-bit conversion takes up to 750 ms
-constexpr uint8_t  MAX_BAD_READS = 5;     // consecutive failures before fault
+constexpr uint32_t SAMPLE_MS     = 2000;  // DHT11 needs >= 1 s between reads; 2 s is reliable
+constexpr uint8_t  MAX_BAD_READS = 5;     // consecutive failures before fault (~10 s)
 constexpr uint32_t PULSE_HALF_MS = 250;   // 250 on / 250 off = 2 Hz
 
-OneWire bus(PIN_SENSOR);
-DallasTemperature sensors(&bus);
+// A read takes ~25 ms (18 ms of it is a yielding delay, ~4 ms with interrupts off).
+DHT dht(PIN_SENSOR, DHT11);
 
-bool relayOn = false;
-bool sensorFault = true;   // until the first good reading
+// Shared with the web UI. sensorFault is true until the first good reading.
+Status status = {NAN, NAN, false, true, DEFAULT_LIMITS};
+bool& relayOn = status.relayOn;
+bool& sensorFault = status.sensorFault;
 uint8_t badReads = 0;
-float lastTemp = NAN;
 
 void setLed(bool on) { digitalWrite(PIN_LED, (on ^ LED_ACTIVE_LOW) ? HIGH : LOW); }
 
@@ -47,9 +49,9 @@ void setRelay(bool on) {
   Serial.printf("Relay %s\n", on ? "ON" : "OFF");
 }
 
-void handleReading(float t) {
-  // -127 = no sensor/CRC error, 85 = power-on value (not a real conversion)
-  if (t == DEVICE_DISCONNECTED_C || t == 85.0f || t < -55.0f || t > 125.0f) {
+void handleReading(float t, float h) {
+  // NAN = no response / checksum error. DHT11 range is 0-50 C.
+  if (isnan(t) || t < 0.0f || t > 50.0f) {
     if (badReads < 255) badReads++;
     Serial.printf("Bad reading (%.2f), %d in a row\n", t, badReads);
     if (badReads >= MAX_BAD_READS && !sensorFault) {
@@ -63,13 +65,14 @@ void handleReading(float t) {
   if (sensorFault) Serial.println("Sensor OK");
   sensorFault = false;
   badReads = 0;
-  lastTemp = t;
+  status.temp = t;
+  status.humidity = h;   // informational only, NAN if that byte was bad
 
-  if (t <= TEMP_ON) setRelay(true);
-  else if (t >= TEMP_OFF) setRelay(false);
+  if (t <= status.limits.on) setRelay(true);
+  else if (t >= status.limits.off) setRelay(false);
   // between the two: keep current state (hysteresis)
 
-  Serial.printf("%.2f C  relay=%s\n", t, relayOn ? "ON" : "OFF");
+  Serial.printf("%.1f C  %.0f %%RH  relay=%s\n", t, h, relayOn ? "ON" : "OFF");
 }
 
 void updateLed(uint32_t now) {
@@ -97,29 +100,33 @@ void setup() {
   delay(200);
   Serial.println("\nProofing box booted");
 
-  sensors.begin();
-  sensors.setWaitForConversion(false);   // non-blocking, keeps LED timing smooth
-  Serial.printf("Found %d sensor(s) on GPIO%d\n", sensors.getDeviceCount(), PIN_SENSOR);
-  Serial.printf("Relay ON <= %.1f C, OFF >= %.1f C\n", TEMP_ON, TEMP_OFF);
+  dht.begin();
+  Serial.printf("DHT11 on GPIO%d\n", PIN_SENSOR);
+  status.limits = loadLimits();
+  Serial.printf("Relay ON <= %.1f C, OFF >= %.1f C\n", status.limits.on, status.limits.off);
 
-  sensors.requestTemperatures();
+  netBegin();
 }
 
 void loop() {
-  static uint32_t lastRequest = millis();
-  static bool pending = true;
+  static uint32_t lastRead = millis();   // first read after SAMPLE_MS: lets the DHT11 settle
   uint32_t now = millis();
 
-  if (pending && now - lastRequest >= CONVERT_MS) {
-    handleReading(sensors.getTempCByIndex(0));
-    pending = false;
-  }
-  if (!pending && now - lastRequest >= SAMPLE_MS) {
-    sensors.requestTemperatures();
-    lastRequest = now;
-    pending = true;
+  if (now - lastRead >= SAMPLE_MS) {
+    lastRead = now;
+    float t = dht.readTemperature(false, true);   // force a fresh read
+    float h = dht.readHumidity();                 // same transfer, no second read
+    handleReading(t, h);
   }
 
   updateLed(now);
+
+  netLoop(now);
+  Limits l;
+  if (netTakeLimits(l)) {
+    status.limits = l;   // takes effect on the next reading
+    saveLimits(l);
+    Serial.printf("New limits: ON <= %.1f C, OFF >= %.1f C\n", l.on, l.off);
+  }
   delay(10);
 }
