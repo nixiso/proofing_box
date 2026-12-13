@@ -111,7 +111,7 @@ const $=id=>document.getElementById(id);let filled=false;
 async function poll(){try{const s=await(await fetch('/api/status')).json();
 $('temp').textContent=s.fault?'Sensor fault':s.temp.toFixed(1)+' °C';
 $('hum').textContent=s.hum==null?'--':s.hum.toFixed(0)+' %';
-$('relay').textContent=s.fault?'OFF (fault)':(s.relay?'ON':'off');
+$('relay').textContent=s.relay?'ON':'off';
 $('range').textContent=s.on.toFixed(1)+' – '+s.off.toFixed(1)+' °C';
 $('net').textContent=s.net;
 if(!filled){$('on').value=s.on;$('off').value=s.off;filled=true}}catch(e){$('net').textContent='Offline?'}}
